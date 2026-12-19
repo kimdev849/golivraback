@@ -15,10 +15,13 @@ const pawapay = require('./pawapay.service');
 const { createHttpError } = require('../../utils/http');
 const { info: logInfo, warn: logWarn, error: logError } = require('../../utils/logger');
 
-const PAYMENT_MODE = String(process.env.PAYMENT_MODE || 'test').toLowerCase();
+function getMode() {
+  return pawapay.getMode();
+}
 
 function isTestPaymentMode() {
-  return ['test', 'mock', 'dev'].includes(PAYMENT_MODE) || !pawapay.isLive();
+  // Seul le mode mock simule le paiement sans aucun appel réseau.
+  return pawapay.getMode() === 'mock';
 }
 
 /**
@@ -135,8 +138,8 @@ async function initiate(db, commandeId, clientId, payload) {
     throw createHttpError(400, 'Montant de paiement invalide.');
   }
 
-  // Mode test : on simule un succès immédiat
-  if (isTestPaymentMode() && !pawapay.isLive()) {
+  // Mode mock : simulation locale immédiate, aucun appel réseau.
+  if (isTestPaymentMode()) {
     const now = new Date().toISOString();
     const reference = `TEST_${Date.now()}`;
     const updated = await paymentRepo.update(db, paiement.id, {
@@ -180,7 +183,7 @@ async function initiate(db, commandeId, clientId, payload) {
     },
   });
 
-  if (!apiRes.ok) {
+  if (!apiRes.ok || apiRes.simulated) {
     await paymentRepo.update(db, paiement.id, {
       statut: 'echoue',
       failure_reason: apiRes.error || 'pawapay_error',
@@ -188,21 +191,8 @@ async function initiate(db, commandeId, clientId, payload) {
     throw createHttpError(502, `PawaPay injoignable : ${apiRes.error || 'erreur inconnue'}`);
   }
 
-  if (apiRes.simulated) {
-    // Mode test (clé présente mais endpoint fake) — on simule le succès
-    const now = new Date().toISOString();
-    const updated = await paymentRepo.update(db, paiement.id, {
-      statut: 'valide',
-      pawapay_deposit_id: depositId,
-      reference_externe: depositId,
-      numero_transaction: depositId,
-      paye_at: now,
-      metadata: { ...(paiement.metadata || {}), mode: 'simulated_live', paid_at: now },
-    });
-    return { paiement: updated, commande, simulation: true, dejaValide: false };
-  }
-
-  // Live OK : on stocke l'identifiant PawaPay, on attend le webhook
+  // Appel PawaPay accepté : on stocke l'identifiant, on attend la confirmation
+  // (webhook vérifié auprès de l'API PawaPay).
   const updated = await paymentRepo.update(db, paiement.id, {
     pawapay_deposit_id: depositId,
     provider_correspondent: providerCorrespondent,
@@ -292,7 +282,7 @@ async function markAsFailed(db, paiementId, raison) {
 }
 
 module.exports = {
-  PAYMENT_MODE,
+  getMode,
   isTestPaymentMode,
   initiate,
   computePayableAmount,
@@ -302,3 +292,9 @@ module.exports = {
   ensurePendingPayment,
   markAsFailed,
 };
+
+// Rétro-compatibilité : lecture dynamique du mode (mock | sandbox | live).
+Object.defineProperty(module.exports, 'PAYMENT_MODE', {
+  enumerable: true,
+  get: getMode,
+});

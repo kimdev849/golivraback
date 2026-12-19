@@ -1,31 +1,33 @@
 /**
  * Webhook PawaPay — payout (retrait)
  *
- * Événements : COMPLETED, FAILED, REJECTED, EXPIRED.
- * Le payout est lié à un `withdrawals` via `payoutId`.
+ * Le callback est un déclencheur : le statut officiel, le montant, la devise
+ * et l'identifiant du payout sont vérifiés auprès de PawaPay avant de
+ * confirmer ou d'échouer un retrait.
  */
 
-const crypto = require('crypto');
 const withdrawalRepo = require('../repositories/withdrawal.repository');
 const withdrawalService = require('../services/withdrawal.service');
-const paymentRepo = require('../repositories/payment.repository');
 const { pickString, isSuccessStatus, isFailedStatus, isProcessingStatus, extractPawapayId, extractMetadata } = require('../dto/webhook.dto');
 const { info: logInfo, warn: logWarn, error: logError } = require('../../utils/logger');
+const { loadConfig } = require('../config/pawapay.config');
+const { verifyCallbackSignature } = require('../services/pawapay-callback-signature.service');
+const { verifyPayoutWithPawapay } = require('../services/pawapay-verification.service');
 
-const WEBHOOK_SECRET = process.env.PAWAPAY_WEBHOOK_SECRET;
-
-function verifySignature(rawBody, signatureHeader) {
-  if (!WEBHOOK_SECRET) return { ok: true, skipped: true };
-  if (!signatureHeader) return { ok: false, reason: 'header_manquant' };
-  const expected = crypto.createHmac('sha256', WEBHOOK_SECRET).update(rawBody || '').digest('hex');
-  const provided = String(signatureHeader).replace(/^sha256=/, '').trim();
+async function eventAlreadyLogged(db, payoutId) {
+  if (!payoutId) return false;
   try {
-    const a = Buffer.from(expected, 'hex');
-    const b = Buffer.from(provided, 'hex');
-    if (a.length !== b.length) return { ok: false, reason: 'longueur_invalide' };
-    return { ok: crypto.timingSafeEqual(a, b) };
+    const { data, error } = await db
+      .from('pawapay_events')
+      .select('id')
+      .eq('event_type', 'payout')
+      .eq('pawapay_id', payoutId)
+      .limit(1)
+      .maybeSingle();
+    if (error) return false;
+    return Boolean(data);
   } catch {
-    return { ok: false, reason: 'signature_invalide' };
+    return false;
   }
 }
 
@@ -62,51 +64,89 @@ async function logEvent(db, { payoutId, status, payload }) {
   return { inserted: true, id: data?.id };
 }
 
-async function handle(db, payload, { rawBody, signature } = {}) {
-  const sigCheck = verifySignature(rawBody || (typeof payload === 'string' ? payload : JSON.stringify(payload || {})), signature);
-  if (!sigCheck.ok) {
-    logWarn({ msg: 'pawapay_payout_signature_invalide', reason: sigCheck.reason });
-    return { ok: false, code: 'SIGNATURE_INVALIDE' };
+async function handle(db, payload, options = {}) {
+  const { rawBody, signature, headers, method, path } = options;
+
+  if (loadConfig().mode === 'mock') {
+    return { ok: true, ignored: 'mode_mock' };
   }
 
-  const status = pickString(payload.status, payload.transactionStatus, payload.State);
+  const sigCheck = verifyCallbackSignature({
+    rawBody: rawBody !== undefined ? rawBody : JSON.stringify(payload || {}),
+    headers,
+    method,
+    path,
+    legacySignature: signature,
+  });
+  if (!sigCheck.ok) {
+    return { ok: false, code: 'SIGNATURE_INVALIDE', scheme: sigCheck.scheme, reason: sigCheck.reason };
+  }
+
+  const callbackStatus = pickString(payload.status, payload.transactionStatus, payload.State);
   const payoutId = extractPawapayId('payout', payload);
   const meta = extractMetadata(payload.metadata);
 
-  logInfo({ msg: 'pawapay_payout_webhook', payoutId, status });
+  const payoutRow = await findPayout(db, { payoutId, meta });
+  if (!payoutRow) return { ok: true, ignored: 'payout_introuvable' };
+
+  if (!payoutId) return { ok: false, code: 'IDENTIFIANT_MANQUANT' };
+  if (await eventAlreadyLogged(db, payoutId)) return { ok: true, dejaTraite: true };
+
+  const verification = await verifyPayoutWithPawapay({
+    payoutId,
+    expectedAmount: payoutRow.montantFcfa,
+    expectedCurrency: payoutRow.devise || 'XAF',
+  });
+  if (!verification.ok) {
+    logWarn({
+      msg: 'pawapay_payout_verification_refusee',
+      payoutId,
+      code: verification.code,
+    });
+    return { ok: false, code: verification.code, verifie: false };
+  }
+
+  const remoteStatus = verification.status;
+  logInfo({
+    msg: 'pawapay_payout_webhook',
+    payoutId,
+    status: remoteStatus,
+    callbackStatus,
+    signatureScheme: sigCheck.scheme,
+    signatureVerified: sigCheck.verified,
+  });
 
   try {
-    const log = await logEvent(db, { payoutId, status, payload });
+    const log = await logEvent(db, { payoutId, status: remoteStatus, payload });
     if (log.duplicate) return { ok: true, dejaTraite: true };
   } catch (err) {
     logError({ msg: 'pawapay_payout_log_failed', error: err.message });
   }
 
-  const payoutRow = await findPayout(db, { payoutId, meta });
-  if (!payoutRow) return { ok: true, ignored: 'payout_introuvable' };
-
   const now = new Date().toISOString();
 
-  if (isSuccessStatus(status)) {
+  if (isSuccessStatus(remoteStatus)) {
     await withdrawalRepo.updatePayout(db, payoutRow.id, {
       statut: 'reussi',
       termine_at: now,
       response_payload: { ...(payoutRow.responsePayload || {}), webhook: payload },
     });
-    return withdrawalService.completeWithdrawal(db, null, { payoutId });
+    const completed = await withdrawalService.completeWithdrawal(db, null, { payoutId });
+    return { ok: true, ...completed };
   }
 
-  if (isFailedStatus(status)) {
+  if (isFailedStatus(remoteStatus)) {
     await withdrawalRepo.updatePayout(db, payoutRow.id, {
       statut: 'echoue',
       termine_at: now,
-      erreur: status,
+      erreur: remoteStatus,
       response_payload: { ...(payoutRow.responsePayload || {}), webhook: payload },
     });
-    return withdrawalService.failWithdrawal(db, null, `PawaPay ${status}`);
+    const failed = await withdrawalService.failWithdrawal(db, payoutRow.withdrawalId || null, `PawaPay ${remoteStatus}`);
+    return { ok: true, ...failed };
   }
 
-  if (isProcessingStatus(status)) {
+  if (isProcessingStatus(remoteStatus)) {
     await withdrawalRepo.updatePayout(db, payoutRow.id, {
       statut: 'en_traitement',
       response_payload: { ...(payoutRow.responsePayload || {}), webhook: payload },
@@ -114,7 +154,7 @@ async function handle(db, payload, { rawBody, signature } = {}) {
     return { ok: true, payoutRow, processing: true };
   }
 
-  return { ok: true, ignored: 'statut_ignore', status };
+  return { ok: true, ignored: 'statut_ignore', status: remoteStatus };
 }
 
-module.exports = { handle, verifySignature };
+module.exports = { handle };

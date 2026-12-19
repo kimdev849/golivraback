@@ -7,7 +7,7 @@
  *
  * Prérequis :
  *   1. Un serveur GoLivra qui tourne avec OTP_TEST_MODE=1 (le code OTP est
- *      renvoyé dans la réponse) et PAYMENT_MODE=test (paiement simulé).
+ *      renvoyé dans la réponse) et PAWAPAY_MODE=mock (paiement simulé).
  *   2. Variables d'environnement :
  *        API_BASE_URL    (défaut : http://localhost:3001/api)
  *        E2E_PHONE       (optionnel, numéro de test ; sinon généré unique)

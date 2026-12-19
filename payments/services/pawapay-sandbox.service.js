@@ -6,8 +6,8 @@
  *
  * Règles d'or :
  *   1. L'app mobile envoie TOUJOURS le vrai numéro de l'utilisateur.
- *   2. Le backend swap vers le numéro sandbox UNIQUEMENT en mode test
- *      (pawapay.service.isLive() === false).
+ *   2. Le backend swap vers le numéro sandbox UNIQUEMENT en mode sandbox
+ *      (jamais en mode live ; le mode mock n'effectue aucun appel).
  *   3. L'app ne connaît jamais ces numéros.
  *   4. L'admin GoLivra peut « épingler » un scénario par opérateur pour
  *      un user, une commande, ou en global (cf. /api/admin/sandbox/scenario).

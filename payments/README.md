@@ -94,7 +94,7 @@ Trois endpoints :
 - `POST /webhooks/pawapay/payments` — payout Mobile Money (confirme un retrait)
 - `POST /webhooks/pawapay/refunds` — remboursement
 
-Vérification de signature : `X-PawaPay-Signature: sha256=<hex>`. Le secret est `PAWAPAY_WEBHOOK_SECRET`. Si vide, la signature n'est pas vérifiée (dev only).
+Callbacks : un callback n'est jamais une preuve suffisante. Le backend vérifie le statut, le montant, la devise et l'identifiant auprès de l'API PawaPay avant de valider ou d'échouer une opération. Si des en-têtes de signature officiels sont présents (`Signature`, `Signature-Input`, `Content-Digest` — RFC 9421, ECDSA P-256), ils sont vérifiés avec `PAWAPAY_CALLBACK_PUBLIC_KEY`. L'ancien HMAC (`X-PawaPay-Signature`, `PAWAPAY_WEBHOOK_SECRET`) reste optionnel et n'est pas le protocole officiel.
 
 ## Jobs automatiques
 
@@ -107,22 +107,111 @@ Variables d'environnement :
 - `PAYMENTS_SCHEDULER=0` — désactive les jobs
 - `PAYOUT_JOB_INTERVAL_MS=30000`
 - `ESCROW_JOB_INTERVAL_MS=60000`
+- `ORDER_EXPIRY_JOB_INTERVAL_MS=30000`
 - `PAYOUT_AUTO_ENABLED=0` — désactive la soumission auto (l'admin doit approuver)
 - `ESCROW_AUTO_RELEASE=0` — désactive la libération auto
+- `ORDER_EXPIRY_ENABLED=0` — désactive l'expiration automatique des commandes
 
-## Variables d'environnement
+## Configuration — référence unique
+
+Le modèle officiel est `.env.example`. Les noms ci-dessous sont définitifs et
+identiques dans `.env`, `.env.example` et `render.yaml`.
+
+### PawaPay
+
+| Variable | Utilisation | Défaut |
+|----------|-------------|--------|
+| `PAWAPAY_MODE` | `mock`, `sandbox` ou `live` | `mock` |
+| `PAWAPAY_API_BASE` | URL de l'environnement choisi : `https://api.sandbox.pawapay.io` (sandbox) ou `https://api.pawapay.io` (live) | URL du mode |
+| `PAWAPAY_SANDBOX_API_KEY` | Token Sandbox (mode `sandbox` uniquement) | — |
+| `PAWAPAY_LIVE_API_KEY` | Token production (mode `live` uniquement) | — |
+| `PAWAPAY_CALLBACK_PUBLIC_KEY` | Clé publique PEM pour les callbacks signés RFC 9421 | — (facultatif) |
+| `PAWAPAY_WEBHOOK_SECRET` | Ancien mécanisme HMAC, uniquement si nécessaire et compatible | — (facultatif) |
+
+Règles des trois modes :
+
+- `mock` : simulation locale. Aucun appel réseau vers PawaPay (ni URL ni token utilisés).
+- `sandbox` : uniquement `https://api.sandbox.pawapay.io` avec `PAWAPAY_SANDBOX_API_KEY`.
+- `live` : uniquement `https://api.pawapay.io` avec `PAWAPAY_LIVE_API_KEY`.
+
+Validations : si l'URL ou le token ne correspond pas au mode, la configuration
+est invalide et aucun appel réseau n'est fait. Un token de l'autre environnement
+ne peut pas remplacer le token du mode courant.
+
+### Migration depuis les anciens noms
+
+Les anciens noms restent lus temporairement par le code, avec un avertissement
+dans les logs. Ils ne doivent plus apparaître dans `.env`, `.env.example` ni
+Render :
+
+| Ancien nom | Noms définitifs |
+|------------|-----------------|
+| `PAYMENT_MODE` (`test`/`mock`/`dev` → `mock`) | `PAWAPAY_MODE` |
+| `PAWAPAY_BASE_URL` | `PAWAPAY_API_BASE` |
+| `PAWAPAY_API_KEY` | `PAWAPAY_SANDBOX_API_KEY` (sandbox) ou `PAWAPAY_LIVE_API_KEY` (live) |
+
+Règles de migration :
+
+- `PAYMENT_MODE` est utilisé si `PAWAPAY_MODE` est absent. S'ils sont tous les deux définis avec des modes différents, la configuration est invalide.
+- `PAWAPAY_BASE_URL` est utilisé si `PAWAPAY_API_BASE` est absent. S'ils diffèrent, la configuration est invalide.
+- `PAWAPAY_API_KEY` seul devient le token du mode courant. S'il est défini avec le token du mode courant, la configuration est invalide.
+- En mode `mock`, `PAWAPAY_API_KEY` est ignoré.
+
+### Configuration Render
+
+Render ne charge pas `.env` automatiquement. Recopier les variables une par une
+dans **Render → Environment** (ou à l'import de `render.yaml`).
+
+Variables à définir dans Render :
+
+| Variable | Valeur / source |
+|----------|-----------------|
+| `NODE_ENV` | `production` |
+| `PORT` | `3000` |
+| `SUPABASE_URL` | URL du projet Supabase |
+| `SUPABASE_SECRET_KEY` | clé secrète serveur (secret) |
+| `SUPABASE_STORAGE_BUCKET` | `public` |
+| `CORS_ORIGINS` | origines web autorisées, séparées par des virgules |
+| `OTP_TEST_MODE` | `1` sans Twilio, `0` avec Twilio |
+| `ENTERPRISE_AUTO_APPROVE` | `0` en production |
+| `EXPO_ACCESS_TOKEN` | token Expo (secret, optionnel) |
+| `TWILIO_ACCOUNT_SID` | secret, si Twilio actif |
+| `TWILIO_AUTH_TOKEN` | secret, si Twilio actif |
+| `TWILIO_MESSAGING_SERVICE_SID` | secret, si Twilio actif |
+| `TWILIO_FROM_NUMBER` | secret, si Twilio actif |
+| `PAWAPAY_MODE` | `sandbox` pour tester, `live` en production |
+| `PAWAPAY_API_BASE` | URL correspondant exactement au mode |
+| `PAWAPAY_SANDBOX_API_KEY` | token Sandbox (secret) |
+| `PAWAPAY_LIVE_API_KEY` | token production (secret) |
+| `PAWAPAY_CALLBACK_PUBLIC_KEY` | clé publique PEM (facultatif) |
+| `PAWAPAY_WEBHOOK_SECRET` | secret HMAC historique (facultatif) |
+| `GOLIVRA_PLATFORM_USER_ID` | identifiant admin du wallet plateforme |
+| `GOLIVRA_PLATFORM_EMAIL` | `golivra@gmail.com` |
+| `PAYMENTS_SCHEDULER` | `1` |
+| `PAYOUT_AUTO_ENABLED` | `1` |
+| `ESCROW_AUTO_RELEASE` | `1` |
+| `ORDER_EXPIRY_ENABLED` | `1` |
+| `OBSERVABILITY_SCHEDULER` | `1` |
+
+Anciens noms à supprimer de Render s'ils existent : `PAYMENT_MODE`,
+`PAWAPAY_BASE_URL`, `PAWAPAY_API_KEY`.
+
+### Autres variables de paiement
 
 | Variable | Description | Défaut |
 |----------|-------------|--------|
-| `PAWAPAY_BASE_URL` | URL de l'API PawaPay | `https://api.sandbox.pawapay.io` |
-| `PAWAPAY_API_KEY` | Clé Bearer. Si vide → mode simulation | — |
-| `PAWAPAY_WEBHOOK_SECRET` | Secret HMAC pour vérifier les webhooks | — |
-| `PAYMENT_MODE` | `test` ou `live` | `test` |
+| `GOLIVRA_PLATFORM_USER_ID` | Utilisateur admin du wallet plateforme | — |
+| `GOLIVRA_PLATFORM_EMAIL` | E-mail du wallet plateforme | `golivra@gmail.com` |
 | `MIN_RETRAIT_FCFA` | Montant minimum de retrait | `500` |
 | `PAYOUT_MAX_FCFA` | Plafond de retrait | `5_000_000` |
 | `PAYOUT_RETRY_MAX` | Nombre max de tentatives | `3` |
 | `PAYOUT_AUTO_ENABLED` | Active le payout auto | `1` |
 | `ESCROW_AUTO_RELEASE` | Active la libération auto | `1` |
+| `PAYMENTS_SCHEDULER` | Active les jobs paiements | `1` |
+| `PAYOUT_JOB_INTERVAL_MS` | Intervalle du job payout | `30000` |
+| `ESCROW_JOB_INTERVAL_MS` | Intervalle du job escrow | `60000` |
+| `ORDER_EXPIRY_ENABLED` | Active l'expiration des commandes | `1` |
+| `ORDER_EXPIRY_JOB_INTERVAL_MS` | Intervalle du job d'expiration | `30000` |
 
 ## Migration SQL
 

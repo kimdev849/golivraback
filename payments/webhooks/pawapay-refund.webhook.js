@@ -1,33 +1,37 @@
 /**
  * Webhook PawaPay — refund (remboursement)
  *
- * Événement : COMPLETED → marque le paiement "rembourse" et débloque l'escrow.
+ * Le callback est un déclencheur : le statut, le montant, la devise et
+ * l'identifiant du remboursement sont vérifiés auprès de PawaPay avant de
+ * marquer le paiement "rembourse" et de débloquer l'escrow.
  */
 
-const crypto = require('crypto');
 const paymentRepo = require('../repositories/payment.repository');
 const escrowService = require('../services/escrow.service');
 const { pickString, isSuccessStatus, isFailedStatus, extractPawapayId, extractMetadata } = require('../dto/webhook.dto');
 const { info: logInfo, warn: logWarn, error: logError } = require('../../utils/logger');
+const { loadConfig } = require('../config/pawapay.config');
+const { verifyCallbackSignature } = require('../services/pawapay-callback-signature.service');
+const { verifyRefundWithPawapay } = require('../services/pawapay-verification.service');
 
-const WEBHOOK_SECRET = process.env.PAWAPAY_WEBHOOK_SECRET;
-
-function verifySignature(rawBody, signatureHeader) {
-  if (!WEBHOOK_SECRET) return { ok: true, skipped: true };
-  if (!signatureHeader) return { ok: false, reason: 'header_manquant' };
-  const expected = crypto.createHmac('sha256', WEBHOOK_SECRET).update(rawBody || '').digest('hex');
-  const provided = String(signatureHeader).replace(/^sha256=/, '').trim();
+async function eventAlreadyLogged(db, refundId) {
+  if (!refundId) return false;
   try {
-    const a = Buffer.from(expected, 'hex');
-    const b = Buffer.from(provided, 'hex');
-    if (a.length !== b.length) return { ok: false, reason: 'longueur_invalide' };
-    return { ok: crypto.timingSafeEqual(a, b) };
+    const { data, error } = await db
+      .from('pawapay_events')
+      .select('id')
+      .eq('event_type', 'refund')
+      .eq('pawapay_id', refundId)
+      .limit(1)
+      .maybeSingle();
+    if (error) return false;
+    return Boolean(data);
   } catch {
-    return { ok: false, reason: 'signature_invalide' };
+    return false;
   }
 }
 
-async function findPaiement(db, { refundId, meta }) {
+async function findPaiement(db, { meta }) {
   const paiementId = pickString(meta.paiementId, meta.paiement_id);
   if (paiementId) return paymentRepo.findById(db, paiementId);
   const commandeId = pickString(meta.commandeId, meta.commande_id);
@@ -57,30 +61,68 @@ async function logEvent(db, { refundId, status, paiementId, payload }) {
   return { inserted: true, id: data?.id };
 }
 
-async function handle(db, payload, { rawBody, signature } = {}) {
-  const sigCheck = verifySignature(rawBody || (typeof payload === 'string' ? payload : JSON.stringify(payload || {})), signature);
-  if (!sigCheck.ok) {
-    logWarn({ msg: 'pawapay_refund_signature_invalide', reason: sigCheck.reason });
-    return { ok: false, code: 'SIGNATURE_INVALIDE' };
+async function handle(db, payload, options = {}) {
+  const { rawBody, signature, headers, method, path } = options;
+
+  if (loadConfig().mode === 'mock') {
+    return { ok: true, ignored: 'mode_mock' };
   }
 
-  const status = pickString(payload.status, payload.transactionStatus, payload.State);
+  const sigCheck = verifyCallbackSignature({
+    rawBody: rawBody !== undefined ? rawBody : JSON.stringify(payload || {}),
+    headers,
+    method,
+    path,
+    legacySignature: signature,
+  });
+  if (!sigCheck.ok) {
+    return { ok: false, code: 'SIGNATURE_INVALIDE', scheme: sigCheck.scheme, reason: sigCheck.reason };
+  }
+
+  const callbackStatus = pickString(payload.status, payload.transactionStatus, payload.State);
   const refundId = extractPawapayId('refund', payload);
   const meta = extractMetadata(payload.metadata);
 
-  logInfo({ msg: 'pawapay_refund_webhook', refundId, status });
+  const paiement = await findPaiement(db, { meta });
+  if (!paiement) return { ok: true, ignored: 'paiement_introuvable' };
+  if (!refundId) return { ok: false, code: 'IDENTIFIANT_MANQUANT' };
+
+  if (await eventAlreadyLogged(db, refundId)) return { ok: true, dejaTraite: true };
+  if (paiement.statut === 'rembourse') return { ok: true, dejaRembourse: true };
+
+  const verification = await verifyRefundWithPawapay({
+    refundId,
+    expectedAmount: paiement.montantFcfa,
+    expectedCurrency: 'XAF',
+  });
+  if (!verification.ok) {
+    logWarn({
+      msg: 'pawapay_refund_verification_refusee',
+      refundId,
+      paiementId: paiement.id,
+      code: verification.code,
+    });
+    return { ok: false, code: verification.code, verifie: false };
+  }
+
+  const remoteStatus = verification.status;
+  logInfo({
+    msg: 'pawapay_refund_webhook',
+    refundId,
+    status: remoteStatus,
+    callbackStatus,
+    signatureScheme: sigCheck.scheme,
+    signatureVerified: sigCheck.verified,
+  });
 
   try {
-    const log = await logEvent(db, { refundId, status, paiementId: null, payload });
+    const log = await logEvent(db, { refundId, status: remoteStatus, paiementId: paiement.id, payload });
     if (log.duplicate) return { ok: true, dejaTraite: true };
   } catch (err) {
     logError({ msg: 'pawapay_refund_log_failed', error: err.message });
   }
 
-  const paiement = await findPaiement(db, { refundId, meta });
-  if (!paiement) return { ok: true, ignored: 'paiement_introuvable' };
-
-  if (isSuccessStatus(status)) {
+  if (isSuccessStatus(remoteStatus)) {
     const now = new Date().toISOString();
     const updated = await paymentRepo.update(db, paiement.id, {
       statut: 'rembourse',
@@ -91,7 +133,6 @@ async function handle(db, payload, { rawBody, signature } = {}) {
       metadata: { ...(paiement.metadata || {}), pawapay_refund: { payload, received_at: now } },
     });
 
-    // Rembourse tous les escrows actifs de la commande
     let refunds = [];
     try {
       refunds = await escrowService.refundAllForCommande(db, paiement.commandeId, {
@@ -105,12 +146,12 @@ async function handle(db, payload, { rawBody, signature } = {}) {
     return { ok: true, paiement: updated, refunds };
   }
 
-  if (isFailedStatus(status)) {
-    logWarn({ msg: 'pawapay_refund_failed', refundId, status });
+  if (isFailedStatus(remoteStatus)) {
+    logWarn({ msg: 'pawapay_refund_failed', refundId, status: remoteStatus });
     return { ok: true, refundEchoue: true };
   }
 
-  return { ok: true, ignored: 'statut_ignore', status };
+  return { ok: true, ignored: 'statut_ignore', status: remoteStatus };
 }
 
-module.exports = { handle, verifySignature };
+module.exports = { handle };

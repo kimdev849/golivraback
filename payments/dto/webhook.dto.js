@@ -51,6 +51,22 @@ function extractPawapayId(eventType, payload = {}) {
   return null;
 }
 
+/**
+ * Déballe une réponse de statut PawaPay : v2 enveloppe `{ status: 'FOUND', data: {...} }`,
+ * v1 renvoie un objet plat `{ depositId, status, amount, currency }`.
+ */
+function unwrapStatusPayload(json) {
+  if (!json || typeof json !== 'object') return json;
+  const data = json.data;
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const hasFlatId = json.depositId || json.payoutId || json.refundId;
+    if (!hasFlatId && (json.status === 'FOUND' || json.status === 'SUCCESS' || typeof data.status === 'string')) {
+      return data;
+    }
+  }
+  return json;
+}
+
 module.exports = {
   isSuccessStatus,
   isFailedStatus,
@@ -58,4 +74,5 @@ module.exports = {
   extractMetadata,
   pickString,
   extractPawapayId,
+  unwrapStatusPayload,
 };

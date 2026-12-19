@@ -1,24 +1,39 @@
 /**
  * Service — PawaPay API client
- * Client HTTP minimal pour les opérations deposit / payout / refund.
+ * Client HTTP minimal pour les opérations deposit / payout / refund / statut.
  *
- * Variables d'environnement :
- *   - PAWAPAY_BASE_URL      : ex. https://api.sandbox.pawapay.io  (défaut sandbox)
- *   - PAWAPAY_API_KEY       : clé Bearer à fournir
- *   - PAWAPAY_WEBHOOK_SECRET: secret HMAC pour vérifier les webhooks
+ * Modes (cf. payments/config/pawapay.config.js) :
+ *   - mock    : aucun appel réseau, réponse simulée locale.
+ *   - sandbox : https://api.sandbox.pawapay.io + PAWAPAY_SANDBOX_API_KEY.
+ *   - live    : https://api.pawapay.io + PAWAPAY_LIVE_API_KEY.
  *
- * Mode "simulation" : si PAWAPAY_API_KEY n'est pas défini, les méthodes renvoient
- * un objet factice (succès) — utile en dev / démo avant l'obtention des credentials.
+ * Auth sortante : Authorization: Bearer <token du mode courant>.
+ * Les tokens et secrets ne sont jamais journalisés ni renvoyés.
  */
 
 const { info: logInfo, warn: logWarn, error: logError } = require('../../utils/logger');
+const { loadConfig, describeConfig } = require('../config/pawapay.config');
+const { unwrapStatusPayload } = require('../dto/webhook.dto');
 
-const BASE_URL = (process.env.PAWAPAY_BASE_URL || 'https://api.sandbox.pawapay.io').replace(/\/+$/, '');
-const API_KEY = String(process.env.PAWAPAY_API_KEY || '').trim();
-const WEBHOOK_SECRET = String(process.env.PAWAPAY_WEBHOOK_SECRET || '').trim();
+function getConfig() {
+  return loadConfig();
+}
 
+function getMode() {
+  return getConfig().mode;
+}
+
+/** Vrai uniquement en mode live (jamais déduit de la présence d'une clé). */
 function isLive() {
-  return Boolean(API_KEY);
+  return getMode() === 'live';
+}
+
+function isSandbox() {
+  return getMode() === 'sandbox';
+}
+
+function isMock() {
+  return getMode() === 'mock';
 }
 
 function countryToCorrespondent(country, provider) {
@@ -37,28 +52,59 @@ function providerToType(methode) {
   return 'MM';
 }
 
+function configError(cfg) {
+  // Message sûr : noms de variables et URLs uniquement, jamais de token.
+  const err = new Error(`Configuration PawaPay invalide (${cfg.errors.join(' ')}).`);
+  err.code = 'PAWAPAY_CONFIG_INVALIDE';
+  err.status = 500;
+  return err;
+}
+
 async function httpJson(path, body, { method = 'POST' } = {}) {
-  if (!isLive()) {
-    return { ok: false, simulated: true, reason: 'PAWAPAY_API_KEY manquant', path, body };
+  const cfg = loadConfig();
+
+  if (cfg.mode === 'mock') {
+    // Aucun réseau en mode mock.
+    return { ok: false, simulated: true, reason: 'mode_mock', path, body };
   }
-  const url = `${BASE_URL}${path}`;
+
+  if (!cfg.valid) {
+    logError({ msg: 'pawapay_config_invalide', mode: cfg.mode, errors: cfg.errors });
+    throw configError(cfg);
+  }
+
+  const url = `${cfg.baseUrl}${path}`;
   const res = await fetch(url, {
     method,
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${API_KEY}`,
+      Authorization: `Bearer ${cfg.token}`,
     },
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
   let json = null;
   if (text) {
-    try { json = JSON.parse(text); } catch { json = { raw: text }; }
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = { raw: text };
+    }
   }
   if (!res.ok) {
-    logError({ msg: 'pawapay_http_error', url, status: res.status, body: json });
+    // On ne journalise ni les en-têtes ni le token. Le corps d'erreur PawaPay
+    // est un code/message métier (pas un secret).
+    logError({
+      msg: 'pawapay_http_error',
+      mode: cfg.mode,
+      host: new URL(cfg.baseUrl).host,
+      path,
+      status: res.status,
+      code: json?.code || json?.errorCode || null,
+    });
     const err = new Error(`PawaPay ${res.status}`);
     err.status = res.status;
+    err.code = json?.code || json?.errorCode || 'PAWAPAY_HTTP_ERROR';
     err.body = json;
     throw err;
   }
@@ -69,13 +115,17 @@ async function httpJson(path, body, { method = 'POST' } = {}) {
  * Initie un deposit (paiement client).
  *
  * En mode sandbox, `numeroCompte` peut être swappé automatiquement par le
- * scénario actif (cf. pawapay-sandbox.service). Le mobile envoie toujours
- * le vrai numéro ; le backend fait le swap.
- *
- * @see https://docs.pawapay.io/#operation/initiateDeposit
+ * scénario actif (cf. pawapay-sandbox.service). En mode live, le vrai numéro
+ * est toujours utilisé.
  */
 async function initiateDeposit({ depositId, montantFcfa, currency = 'XAF', methode, numeroCompte, pays = 'CG', metadata = [], sandboxContext = null }) {
-  const sandboxResolution = sandboxContext ? resolveSandboxPhone(sandboxContext, numeroCompte, methode) : null;
+  const cfg = loadConfig();
+  if (cfg.mode === 'mock') {
+    return { ok: true, simulated: true, data: null, sandbox: null };
+  }
+
+  const sandboxResolution =
+    cfg.mode === 'sandbox' ? resolveSandboxPhone(sandboxContext, numeroCompte, methode) : null;
   const finalPhone = sandboxResolution?.numeroCompte || numeroCompte;
   const finalMethode = sandboxResolution?.methode || methode;
   const finalPays = sandboxResolution?.pays || pays;
@@ -97,19 +147,22 @@ async function initiateDeposit({ depositId, montantFcfa, currency = 'XAF', metho
     const json = await httpJson('/deposits', payload);
     return { ok: true, simulated: false, data: json, sandbox: sandboxResolution };
   } catch (err) {
-    if (!isLive()) return { ok: true, simulated: true, data: null, sandbox: sandboxResolution };
-    return { ok: false, simulated: false, error: err.message, body: err.body, sandbox: sandboxResolution };
+    return { ok: false, simulated: false, error: err.message, code: err.code || null, sandbox: sandboxResolution };
   }
 }
 
 /**
  * Initie un payout (retrait vers Mobile Money).
  * Même logique sandbox que initiateDeposit.
- *
- * @see https://docs.pawapay.io/#operation/initiatePayout
  */
 async function initiatePayout({ payoutId, montantFcfa, currency = 'XAF', methode, numeroCompte, pays = 'CG', nomBeneficiaire, metadata = [], sandboxContext = null }) {
-  const sandboxResolution = sandboxContext ? resolveSandboxPhone(sandboxContext, numeroCompte, methode) : null;
+  const cfg = loadConfig();
+  if (cfg.mode === 'mock') {
+    return { ok: true, simulated: true, data: null, sandbox: null };
+  }
+
+  const sandboxResolution =
+    cfg.mode === 'sandbox' ? resolveSandboxPhone(sandboxContext, numeroCompte, methode) : null;
   const finalPhone = sandboxResolution?.numeroCompte || numeroCompte;
   const finalMethode = sandboxResolution?.methode || methode;
   const finalPays = sandboxResolution?.pays || pays;
@@ -132,19 +185,19 @@ async function initiatePayout({ payoutId, montantFcfa, currency = 'XAF', methode
     const json = await httpJson('/payouts', payload);
     return { ok: true, simulated: false, data: json, sandbox: sandboxResolution };
   } catch (err) {
-    if (!isLive()) return { ok: true, simulated: true, data: null, sandbox: sandboxResolution };
-    return { ok: false, simulated: false, error: err.message, body: err.body, sandbox: sandboxResolution };
+    return { ok: false, simulated: false, error: err.message, code: err.code || null, sandbox: sandboxResolution };
   }
 }
 
 /**
  * Initie un remboursement (refund) d'un dépôt PawaPay.
- * L'argent est reversé automatiquement sur le numéro Mobile Money du payeur.
- *
- * @see https://docs.pawapay.io/#operation/initiateDepositRefund
  */
 async function initiateRefund({ refundId, depositId, montantFcfa, motif = null, metadata = [] }) {
   if (!depositId) return { ok: false, simulated: false, error: 'deposit_id_manquant' };
+  const cfg = loadConfig();
+  if (cfg.mode === 'mock') {
+    return { ok: true, simulated: true, data: null };
+  }
   const payload = {
     refundId,
     depositId,
@@ -157,8 +210,56 @@ async function initiateRefund({ refundId, depositId, montantFcfa, motif = null, 
     const json = await httpJson(`/deposits/${encodeURIComponent(depositId)}/refunds`, payload);
     return { ok: true, simulated: false, data: json };
   } catch (err) {
-    if (!isLive()) return { ok: true, simulated: true, data: null };
-    return { ok: false, simulated: false, error: err.message, body: err.body };
+    return { ok: false, simulated: false, error: err.message, code: err.code || null };
+  }
+}
+
+/**
+ * Statut d'un dépôt auprès de PawaPay (GET /deposits/{depositId}).
+ * Sert à vérifier un callback avant de valider un paiement.
+ * En mode mock : aucun réseau, réponse non vérifiée.
+ */
+async function getDepositStatus(depositId) {
+  const cfg = loadConfig();
+  if (cfg.mode === 'mock') {
+    return { ok: false, simulated: true, code: 'MODE_MOCK', error: 'mode_mock' };
+  }
+  if (!depositId) return { ok: false, simulated: false, code: 'IDENTIFIANT_MANQUANT', error: 'deposit_id_manquant' };
+  try {
+    const json = await httpJson(`/deposits/${encodeURIComponent(depositId)}`, null, { method: 'GET' });
+    return { ok: true, simulated: false, data: unwrapStatusPayload(json) };
+  } catch (err) {
+    return { ok: false, simulated: false, code: err.code || 'STATUT_INDISPONIBLE', error: err.message };
+  }
+}
+
+/** Statut d'un payout (GET /payouts/{payoutId}). */
+async function getPayoutStatus(payoutId) {
+  const cfg = loadConfig();
+  if (cfg.mode === 'mock') {
+    return { ok: true, simulated: true, data: { payoutId, status: 'COMPLETED' } };
+  }
+  if (!payoutId) return { ok: false, simulated: false, code: 'IDENTIFIANT_MANQUANT', error: 'payout_id_manquant' };
+  try {
+    const json = await httpJson(`/payouts/${encodeURIComponent(payoutId)}`, null, { method: 'GET' });
+    return { ok: true, simulated: false, data: unwrapStatusPayload(json) };
+  } catch (err) {
+    return { ok: false, simulated: false, code: err.code || 'STATUT_INDISPONIBLE', error: err.message };
+  }
+}
+
+/** Statut d'un remboursement (GET /refunds/{refundId}). */
+async function getRefundStatus(refundId) {
+  const cfg = loadConfig();
+  if (cfg.mode === 'mock') {
+    return { ok: false, simulated: true, code: 'MODE_MOCK', error: 'mode_mock' };
+  }
+  if (!refundId) return { ok: false, simulated: false, code: 'IDENTIFIANT_MANQUANT', error: 'refund_id_manquant' };
+  try {
+    const json = await httpJson(`/refunds/${encodeURIComponent(refundId)}`, null, { method: 'GET' });
+    return { ok: true, simulated: false, data: unwrapStatusPayload(json) };
+  } catch (err) {
+    return { ok: false, simulated: false, code: err.code || 'STATUT_INDISPONIBLE', error: err.message };
   }
 }
 
@@ -183,7 +284,7 @@ function resolveSandboxPhone(sandboxContext, numeroCompte, methode) {
     utilisateurId: sandboxContext?.utilisateurId || null,
     commandeId: sandboxContext?.commandeId || null,
     numeroCompte,
-    operateur: methode, // 'mtn_money' | 'airtel_money' (sandbox résout la clé MTN_COG / AIRTEL_COG)
+    operateur: methode,
   });
 }
 
@@ -198,19 +299,6 @@ function appendSandboxMetadata(metadata, sandboxResolution) {
   ];
 }
 
-/**
- * Vérifie le statut d'un payout.
- */
-async function getPayoutStatus(payoutId) {
-  if (!isLive()) return { ok: true, simulated: true, data: { payoutId, status: 'COMPLETED' } };
-  try {
-    const json = await httpJson(`/payouts/${encodeURIComponent(payoutId)}`, null, { method: 'GET' });
-    return { ok: true, simulated: false, data: json };
-  } catch (err) {
-    return { ok: false, simulated: false, error: err.message, body: err.body };
-  }
-}
-
 function normalizePhone(num) {
   if (!num) return null;
   const s = String(num).replace(/[^\d+]/g, '');
@@ -222,25 +310,31 @@ function normalizePhone(num) {
 }
 
 function logConfig() {
-  logInfo({
-    msg: 'pawapay_config',
-    live: isLive(),
-    base_url: BASE_URL,
-    webhook_secret_set: Boolean(WEBHOOK_SECRET),
-  });
+  const summary = describeConfig();
+  logInfo({ msg: 'pawapay_config', ...summary });
+  if (summary.warnings && summary.warnings.length > 0) {
+    logWarn({ msg: 'pawapay_config_migration', mode: summary.mode, warnings: summary.warnings });
+  }
+  if (!summary.valid) {
+    logWarn({ msg: 'pawapay_config_invalide', mode: summary.mode, errors: summary.errors });
+  }
 }
 
 module.exports = {
+  getConfig,
+  getMode,
   isLive,
+  isSandbox,
+  isMock,
   initiateDeposit,
   initiatePayout,
   initiateRefund,
+  getDepositStatus,
   getPayoutStatus,
+  getRefundStatus,
   normalizePhone,
   countryToCorrespondent,
   providerToType,
   logConfig,
-  WEBHOOK_SECRET,
-  BASE_URL,
-  API_KEY,
+  describeConfig,
 };

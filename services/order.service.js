@@ -470,7 +470,7 @@ async function createOrderFromPayload(db, clientId, payload) {
     methode,
     statut: 'en_attente',
     metadata: {
-      mode: String(process.env.PAYMENT_MODE || 'test'),
+      mode: require('../payments/services/pawapay.service').getMode(),
       frais_livraison_fcfa: deliveryTotal,
       ventes_sans_commission_golivra: true,
       split_livraison: {

@@ -39,7 +39,7 @@ Santé de l’API : `GET http://localhost:3000/health`
 | `NODE_ENV` | `development` ou `production` |
 | `SUPABASE_URL` | URL du projet Supabase |
 | `SUPABASE_SECRET_KEY` | Clé **secrète serveur** : `sb_secret_…` ou JWT **service_role**. **Jamais** `sb_publishable_…` (sinon : *permission denied for schema public*). |
-| `SUPABASE_SERVICE_KEY` | (Optionnel) Alias historique de `SUPABASE_SECRET_KEY` si votre hébergeur utilise encore ce nom. |
+| `SUPABASE_SERVICE_KEY` | (Optionnel, ancien alias) Utilisé seulement si `SUPABASE_SECRET_KEY` est vide. Ne pas définir sur Render. |
 | `TWILIO_ACCOUNT_SID` | SID Twilio |
 | `TWILIO_AUTH_TOKEN` | Token Twilio |
 | `TWILIO_FROM_NUMBER` | Numéro expéditeur SMS |
@@ -50,6 +50,8 @@ Santé de l’API : `GET http://localhost:3000/health`
 | `OTP_TABLE` | (Optionnel) Forcer `otp` ou `otp_codes`. Par défaut : détection automatique. |
 | `SUPABASE_STORAGE_BUCKET` | Bucket Storage pour les images (`public` par défaut). Créer le bucket via `sql/fix-otp-and-storage.sql`. |
 | `ENTERPRISE_AUTO_APPROVE` | `1` = commerces actifs à la création (démo). `0` = modération admin (production). |
+
+Variables PawaPay et paiements : voir [`payments/README.md`](./payments/README.md) (noms définitifs et configuration Render).
 
 ## OTP sans Twilio (phase de test)
 
@@ -68,11 +70,12 @@ Exécutez aussi sur Supabase : `sql/fix-otp-and-storage.sql` (tables OTP + bucke
 
 Le module `payments/` orchestre :
 
-- **Paiements client** via PawaPay (deposit) — modes `test` (simulation) et `live` (sandbox / prod)
+- **Paiements client** via PawaPay (deposit) — modes `mock` (simulation locale, sans réseau), `sandbox` et `live`
 - **Escrow** — l'argent du client est bloqué sur le wallet plateforme jusqu'à la livraison
 - **Répartition post-livraison** — marchand (vente nette), livreur / entreprise logistique (frais nets), GoLivra (commission)
 - **Retraits** vers Mobile Money (Airtel / MTN) — auto-approuvés pour les commerces, livreurs, gestionnaires_logistique
-- **Webhooks PawaPay** signés HMAC — deposit / payout / refund
+- **Webhooks PawaPay** (deposit / payout / refund) — statut, montant, devise et identifiant vérifiés auprès de l'API PawaPay avant validation
+- **Configuration** : noms de variables définitifs dans `.env.example` et détaillés dans [`payments/README.md`](./payments/README.md). Render ne charge pas `.env` : recopier les variables dans Render → Environment.
 - **Jobs automatiques** : `payoutJob`, `escrowReleaseJob`
 - **Registre comptable** (`ledger_entries`) — un ledger entry par mouvement, pour audit
 

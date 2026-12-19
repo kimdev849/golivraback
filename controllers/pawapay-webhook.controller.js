@@ -19,6 +19,9 @@ async function handleDeposit(req, res) {
     const result = await depositWebhook.handle(db, req.body || {}, {
       rawBody: req.rawBody,
       signature: getSignature(req),
+      headers: req.headers,
+      method: req.method,
+      path: req.originalUrl ? String(req.originalUrl).split('?')[0] : req.path,
     });
     return res.status(200).json({ ok: true, event: 'deposit', ...result });
   } catch (err) {
@@ -33,6 +36,9 @@ async function handlePayout(req, res) {
     const result = await payoutWebhook.handle(db, req.body || {}, {
       rawBody: req.rawBody,
       signature: getSignature(req),
+      headers: req.headers,
+      method: req.method,
+      path: req.originalUrl ? String(req.originalUrl).split('?')[0] : req.path,
     });
     return res.status(200).json({ ok: true, event: 'payout', ...result });
   } catch (err) {
@@ -47,6 +53,9 @@ async function handleRefund(req, res) {
     const result = await refundWebhook.handle(db, req.body || {}, {
       rawBody: req.rawBody,
       signature: getSignature(req),
+      headers: req.headers,
+      method: req.method,
+      path: req.originalUrl ? String(req.originalUrl).split('?')[0] : req.path,
     });
     return res.status(200).json({ ok: true, event: 'refund', ...result });
   } catch (err) {

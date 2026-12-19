@@ -45,6 +45,9 @@ router.post('/deposits', rawJsonParser, async (req, res, next) => {
     const result = await depositWebhook.handle(db, req.body, {
       rawBody: req.rawBody,
       signature: req.headers['x-pawapay-signature'] || req.headers['x-signature'],
+      headers: req.headers,
+      method: req.method,
+      path: req.originalUrl ? String(req.originalUrl).split('?')[0] : req.path,
     });
     return res.status(200).json({ ok: true, ...result });
   } catch (err) {
@@ -59,6 +62,9 @@ router.post('/payments', rawJsonParser, async (req, res, next) => {
     const result = await payoutWebhook.handle(db, req.body, {
       rawBody: req.rawBody,
       signature: req.headers['x-pawapay-signature'] || req.headers['x-signature'],
+      headers: req.headers,
+      method: req.method,
+      path: req.originalUrl ? String(req.originalUrl).split('?')[0] : req.path,
     });
     return res.status(200).json({ ok: true, ...result });
   } catch (err) {
@@ -73,6 +79,9 @@ router.post('/refunds', rawJsonParser, async (req, res, next) => {
     const result = await refundWebhook.handle(db, req.body, {
       rawBody: req.rawBody,
       signature: req.headers['x-pawapay-signature'] || req.headers['x-signature'],
+      headers: req.headers,
+      method: req.method,
+      path: req.originalUrl ? String(req.originalUrl).split('?')[0] : req.path,
     });
     return res.status(200).json({ ok: true, ...result });
   } catch (err) {

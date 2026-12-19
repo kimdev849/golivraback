@@ -10,7 +10,6 @@ const { getPricingConfig, randomTestPaymentAmount } = require('./pricing.service
 const newPaymentService = require('../payments/services/payment.service');
 const { normalizePaymentRequest } = require('../payments/dto/payment.dto');
 
-const PAYMENT_MODE = newPaymentService.PAYMENT_MODE;
 const isTestPaymentMode = newPaymentService.isTestPaymentMode;
 
 async function assertOrderOwnedByClient(db, commandeId, clientId) {
@@ -79,10 +78,15 @@ async function assertCommandePayee(db, commandeId) {
 }
 
 module.exports = {
-  PAYMENT_MODE,
   isTestPaymentMode,
   payOrderForClient,
   assertCommandePayee,
   getPendingPaymentForOrder,
   assertOrderOwnedByClient,
 };
+
+// Rétro-compatibilité : lecture dynamique du mode (mock | sandbox | live).
+Object.defineProperty(module.exports, 'PAYMENT_MODE', {
+  enumerable: true,
+  get: () => newPaymentService.getMode(),
+});
