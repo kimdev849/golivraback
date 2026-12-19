@@ -114,16 +114,19 @@ function checkRemoteDocument({ doc, idFields, expectedId, expectedAmount, expect
 
   const success = isSuccessStatus(remoteStatus);
   const failed = ['FAILED', 'REJECTED', 'CANCELLED', 'EXPIRED', 'ERROR'].includes(remoteStatus);
+  // Motif d'échec précis renvoyé par PawaPay (ex. INSUFFICIENT_BALANCE), jamais
+  // affiché brut au client : le DTO le normalise en code public.
+  const failureReason = pickString(doc.failureReason, doc.failureCode, doc.reason);
   // Statut non terminal (PENDING, PROCESSING…) : rien à valider.
   if (!success && !failed) {
-    return { ok: true, verified: true, status: remoteStatus, terminal: false };
+    return { ok: true, verified: true, status: remoteStatus, terminal: false, failureReason };
   }
 
   // Pour tout statut terminal (succès comme échec), l'identifiant, le montant
   // et la devise doivent correspondre à l'opération locale.
   const remoteId = idFields.map((f) => doc[f]).find((v) => v !== undefined && v !== null && String(v).trim());
   if (!sameId(remoteId, expectedId)) {
-    return { ok: false, code: 'IDENTIFIANT_INVALIDE', verified: false, status: remoteStatus };
+    return { ok: false, code: 'IDENTIFIANT_INVALIDE', verified: false, status: remoteStatus, failureReason };
   }
 
   const expected = normalizeAmount(expectedAmount);
@@ -136,6 +139,7 @@ function checkRemoteDocument({ doc, idFields, expectedId, expectedAmount, expect
       status: remoteStatus,
       amount: remote,
       expected_amount: expected,
+      failureReason,
     };
   }
 
@@ -149,6 +153,7 @@ function checkRemoteDocument({ doc, idFields, expectedId, expectedAmount, expect
       status: remoteStatus,
       currency: remoteCur,
       expected_currency: expectedCur,
+      failureReason,
     };
   }
 
@@ -160,6 +165,7 @@ function checkRemoteDocument({ doc, idFields, expectedId, expectedAmount, expect
     terminal: true,
     amount: remote,
     currency: remoteCur,
+    failureReason,
   };
 }
 

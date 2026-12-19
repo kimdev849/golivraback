@@ -13,12 +13,12 @@
  */
 
 const paymentRepo = require('../repositories/payment.repository');
-const escrowService = require('../services/escrow.service');
 const { pickString, isSuccessStatus, isFailedStatus, extractMetadata, extractPawapayId } = require('../dto/webhook.dto');
 const { info: logInfo, warn: logWarn, error: logError } = require('../../utils/logger');
 const { loadConfig } = require('../config/pawapay.config');
 const { verifyCallbackSignature } = require('../services/pawapay-callback-signature.service');
 const { verifyDepositWithPawapay } = require('../services/pawapay-verification.service');
+const { logDepositEvent, settleSuccess, settleFailure } = require('../services/deposit-settlement.service');
 
 async function eventAlreadyLogged(db, depositId) {
   if (!depositId) return false;
@@ -52,28 +52,6 @@ async function findPaiement(db, { depositId, meta }) {
     return paymentRepo.findLatestForCommande(db, commandeId);
   }
   return null;
-}
-
-async function logEvent(db, { depositId, status, paiementId, payload }) {
-  if (!depositId) return { inserted: false, reason: 'pawapay_id_manquant' };
-  const { data, error } = await db
-    .from('pawapay_events')
-    .insert({
-      event_type: 'deposit',
-      pawapay_id: depositId,
-      status: status || null,
-      paiement_id: paiementId || null,
-      payload: payload || {},
-    })
-    .select('id')
-    .maybeSingle();
-  if (error) {
-    if (/unique|duplicate/i.test(error.message || '')) {
-      return { inserted: false, duplicate: true };
-    }
-    throw error;
-  }
-  return { inserted: true, id: data?.id };
 }
 
 async function handle(db, payload, options = {}) {
@@ -147,83 +125,31 @@ async function handle(db, payload, options = {}) {
     }
 
     try {
-      const log = await logEvent(db, { depositId, status: remoteStatus, paiementId: paiement.id, payload });
+      const log = await logDepositEvent(db, { depositId, status: remoteStatus, paiementId: paiement.id, payload });
       if (log.duplicate) return { ok: true, dejaTraite: true };
     } catch (err) {
       logError({ msg: 'pawapay_deposit_log_failed', error: err.message });
     }
 
     if (isSuccessStatus(remoteStatus)) {
-      if (paiement.statut === 'valide') return { ok: true, dejaValide: true };
-      const now = new Date().toISOString();
-      const updated = await paymentRepo.update(db, paiement.id, {
-        statut: 'valide',
-        pawapay_deposit_id: depositId || paiement.pawapayDepositId,
-        reference_externe: depositId || paiement.referenceExterne,
-        numero_transaction: depositId || paiement.numeroTransaction,
-        paye_at: now,
-        metadata: { ...(paiement.metadata || {}), pawapay_deposit: { payload, received_at: now } },
-      });
-
-      // Déclenche l'escrow
-      try {
-        const { escrows, totalBloqueFcfa } = await escrowService.hold(db, updated.commandeId, updated.id);
-
-        const { data: cmd } = await db
-          .from('commandes')
-          .select('statut, expiree_at')
-          .eq('id', updated.commandeId)
-          .maybeSingle();
-        if (cmd) {
-          const patch = {
-            paiement_limite_at: null,
-            updated_at: new Date().toISOString(),
-          };
-          if (
-            cmd.expiree_at == null &&
-            (cmd.statut === 'en_attente' || cmd.statut === 'partiellement_acceptee')
-          ) {
-            patch.acceptation_limite_at = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-          }
-          await db.from('commandes').update(patch).eq('id', updated.commandeId);
-        }
-
-        if (cmd && (cmd.expiree_at != null || cmd.statut === 'remboursee' || cmd.statut === 'annulee')) {
-          try {
-            await escrowService.refundAllForCommande(db, updated.commandeId, {
-              motif: 'Paiement reçu après expiration de la commande',
-              payoutClient: false,
-            });
-            logWarn({ msg: 'escrow_refund_paid_after_expiry', paiementId: updated.id, commandeId: updated.commandeId });
-          } catch (err) {
-            logError({ msg: 'escrow_refund_paid_after_expiry', paiementId: updated.id, error: err.message });
-          }
-        }
-
-        try {
-          const { notifyPaymentConfirmed } = require('../../services/order-notify.service');
-          await notifyPaymentConfirmed(db, updated.commandeId, updated.utilisateurId);
-        } catch (err) {
-          logWarn({ msg: 'pawapay_deposit_notify', paiementId: updated.id, error: err.message });
-        }
-
-        return { ok: true, paiement: updated, escrow: { escrows, totalBloqueFcfa } };
-      } catch (err) {
-        logError({ msg: 'escrow_hold_after_deposit', paiementId: updated.id, error: err.message });
-        return { ok: true, paiement: updated, escrowError: err.message };
+      const settled = await settleSuccess(db, { paiement, depositId, payload });
+      if (settled.dejaValide) return { ok: true, dejaValide: true };
+      if (settled.escrowError) {
+        return { ok: true, paiement: settled.paiement, escrowError: settled.escrowError };
       }
+      return { ok: true, paiement: settled.paiement, escrow: settled.escrow };
     }
 
     if (isFailedStatus(remoteStatus)) {
-      if (paiement.statut === 'echoue') return { ok: true, dejaEchec: true };
-      const now = new Date().toISOString();
-      const updated = await paymentRepo.update(db, paiement.id, {
-        statut: 'echoue',
-        pawapay_deposit_id: depositId || paiement.pawapayDepositId,
-        failure_reason: remoteStatus,
-        metadata: { ...(paiement.metadata || {}), pawapay_deposit: { payload, received_at: now } },
+      const settled = await settleFailure(db, {
+        paiement,
+        depositId,
+        remoteStatus,
+        failureReason: verification.failureReason || remoteStatus,
+        payload,
       });
-      return { ok: true, paiement: updated, echec: true };
+      if (settled.dejaEchec) return { ok: true, dejaEchec: true };
+      return { ok: true, paiement: settled.paiement, echec: true };
     }
 
     return { ok: true, ignored: 'statut_ignore', status: remoteStatus };
@@ -277,7 +203,7 @@ async function handle(db, payload, options = {}) {
   }
 
   try {
-    const log = await logEvent(db, { depositId, status: remoteStatus, paiementId: null, payload });
+    const log = await logDepositEvent(db, { depositId, status: remoteStatus, paiementId: null, payload });
     if (log.duplicate) return { ok: true, dejaTraite: true };
   } catch (err) {
     logError({ msg: 'pawapay_deposit_log_failed', error: err.message });

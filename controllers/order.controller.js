@@ -538,12 +538,13 @@ async function getOrderDetails(req, res, next) {
     // Statut du paiement + montant réellement dû (segments acceptés uniquement).
     const { data: paiementRow } = await db
       .from('paiements')
-      .select('statut')
+      .select('*')
       .eq('commande_id', orderId)
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
     const paiementStatut = paiementRow?.statut ?? null;
+    const paiementDto = require('../payments/dto/payment.dto');
     let totalAPayer = 0;
     for (const sc of enriched) {
       if (PAYABLE_SC_STATUTS.has(sc.statut)) totalAPayer += Number(sc.total ?? 0);
@@ -658,6 +659,23 @@ async function getOrderDetails(req, res, next) {
       sousCommandes: enriched,
       eta,
       paiement_statut: paiementStatut,
+      paiement: paiementRow
+        ? {
+            ...paiementDto.paymentResponse({
+              id: paiementRow.id,
+              statut: paiementRow.statut,
+              methode: paiementRow.methode,
+              montantFcfa: Number(paiementRow.montant ?? 0),
+              referenceExterne: paiementRow.reference_externe,
+              numeroTransaction: paiementRow.numero_transaction,
+              pawapayDepositId: paiementRow.pawapay_deposit_id,
+              failureReason: paiementRow.failure_reason,
+              payeAt: paiementRow.paye_at,
+              creeLe: paiementRow.created_at,
+            }),
+            verification: paiementRow.statut === 'en_attente' ? 'en_attente' : 'confirme',
+          }
+        : null,
       paiement_limite_at: order.paiement_limite_at ?? null,
       acceptation_limite_at: order.acceptation_limite_at ?? null,
       annulation_motif: order.annulation_motif ?? null,
