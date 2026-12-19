@@ -11,7 +11,6 @@ const { getPricingConfig, getPublicPricingSnapshot } = require('../services/pric
 const { getPublicZonesConfig } = require('../services/zones.service');
 const paymentRepo = require('../payments/repositories/payment.repository');
 const { paymentResponse } = require('../payments/dto/payment.dto');
-const paymentStatusService = require('../payments/services/payment-status.service');
 
 async function payOrder(req, res, next) {
   try {
