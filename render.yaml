@@ -29,6 +29,10 @@ services:
         sync: false
       - key: OTP_TEST_MODE
         value: "1"
+      # Production : OTP de test renvoyé UNIQUEMENT pour ces numéros (E.164,
+      # séparés par des virgules). Les autres numéros exigent Twilio.
+      - key: OTP_TEST_PHONES
+        sync: false
       - key: ENTERPRISE_AUTO_APPROVE
         value: "0"
       - key: EXPO_ACCESS_TOKEN

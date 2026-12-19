@@ -115,6 +115,12 @@ async function handle(db, payload, options = {}) {
     signatureVerified: sigCheck.verified,
   });
 
+  // Statut non terminal : rien n'est validé et aucun événement n'est journalisé
+  // (sinon le futur callback terminal serait pris pour un doublon).
+  if (!isSuccessStatus(remoteStatus) && !isFailedStatus(remoteStatus)) {
+    return { ok: true, ignored: 'statut_non_terminal', status: remoteStatus, terminal: false };
+  }
+
   try {
     const log = await logEvent(db, { refundId, status: remoteStatus, paiementId: paiement.id, payload });
     if (log.duplicate) return { ok: true, dejaTraite: true };

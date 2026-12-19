@@ -22,11 +22,12 @@
 // ── Mapping interne GoLivra → clé sandbox ────────────────────────────────────
 const METHODE_TO_OPERATOR_KEY = {
   mtn_money: 'MTN_COG',
-  MTN_MOMO_CG: 'MTN_COG',
-  mtn_momo_cg: 'MTN_COG',
+  MTN_MOMO_COG: 'MTN_COG',
+  mtn_momo_cog: 'MTN_COG',
+  MTN_COG: 'MTN_COG',
   airtel_money: 'AIRTEL_COG',
-  AIRTEL_CG: 'AIRTEL_COG',
-  airtel_cg: 'AIRTEL_COG',
+  AIRTEL_COG: 'AIRTEL_COG',
+  airtel_cog: 'AIRTEL_COG',
 };
 
 const OPERATOR_KEY_TO_METHODE = {
@@ -44,8 +45,9 @@ const SANDBOX = {
     paiement_non_approuve: { msisdn: '+242063456039', statutAttendu: 'FAILED',    delaiMs: 3_000,  libelle: 'Paiement non approuvé',                            messageAdmin: 'L\'utilisateur a rejeté la demande sur son téléphone.' },
     solde_insuffisant: { msisdn: '+242063456049', statutAttendu: 'FAILED',    delaiMs: 3_000,  libelle: 'Solde insuffisant',                                 messageAdmin: 'Compte Mobile Money du client insuffisamment provisionné.' },
     autre_erreur:    { msisdn: '+242063456069', statutAttendu: 'FAILED',    delaiMs: 3_000,  libelle: 'Autre erreur opérateur',                            messageAdmin: 'Erreur générique côté opérateur Mobile Money.' },
-    bloque_soumis:   { msisdn: '+242063456129', statutAttendu: 'PENDING',   delaiMs: 0,      libelle: 'Transaction bloquée / soumise',                    messageAdmin: 'La transaction reste en PENDING — utile pour tester l\'état intermédiaire.' },
+    bloque_soumis:   { msisdn: '+242063456129', statutAttendu: 'SUBMITTED', delaiMs: 0,      libelle: 'Transaction bloquée / soumise',                    messageAdmin: 'La transaction reste en SUBMITTED — utile pour tester l\'état intermédiaire.' },
     destinataire_introuvable: { msisdn: '+242063456089', statutAttendu: 'FAILED',    delaiMs: 3_000,  libelle: 'Destinataire introuvable (payout)',                 messageAdmin: 'Le numéro destinataire du retrait n\'existe pas.' },
+    destinataire_autre_erreur: { msisdn: '+242063456119', statutAttendu: 'FAILED',   delaiMs: 3_000,  libelle: 'Autre erreur destinataire (payout)',                messageAdmin: 'Erreur générique côté destinataire du retrait.' },
   },
   AIRTEL_COG: {
     pays: 'CG',
@@ -54,8 +56,9 @@ const SANDBOX = {
     paiement_non_approuve: { msisdn: '+242053456039', statutAttendu: 'FAILED',    delaiMs: 3_000,  libelle: 'Paiement non approuvé',                            messageAdmin: 'L\'utilisateur a rejeté la demande sur son téléphone.' },
     solde_insuffisant: { msisdn: '+242053456049', statutAttendu: 'FAILED',    delaiMs: 3_000,  libelle: 'Solde insuffisant',                                 messageAdmin: 'Compte Airtel Money du client insuffisamment provisionné.' },
     autre_erreur:    { msisdn: '+242053456069', statutAttendu: 'FAILED',    delaiMs: 3_000,  libelle: 'Autre erreur opérateur',                            messageAdmin: 'Erreur générique côté Airtel Money.' },
-    bloque_soumis:   { msisdn: '+242053456129', statutAttendu: 'PENDING',   delaiMs: 0,      libelle: 'Transaction bloquée / soumise',                    messageAdmin: 'La transaction reste en PENDING — utile pour tester l\'état intermédiaire.' },
+    bloque_soumis:   { msisdn: '+242053456129', statutAttendu: 'SUBMITTED', delaiMs: 0,      libelle: 'Transaction bloquée / soumise',                    messageAdmin: 'La transaction reste en SUBMITTED — utile pour tester l\'état intermédiaire.' },
     destinataire_introuvable: { msisdn: '+242053456089', statutAttendu: 'FAILED',    delaiMs: 3_000,  libelle: 'Destinataire introuvable (payout)',                 messageAdmin: 'Le numéro destinataire du retrait n\'existe pas.' },
+    destinataire_autre_erreur: { msisdn: '+242053456119', statutAttendu: 'FAILED',   delaiMs: 3_000,  libelle: 'Autre erreur destinataire (payout)',                messageAdmin: 'Erreur générique côté destinataire du retrait.' },
   },
 };
 
@@ -233,6 +236,27 @@ function resolvePhoneForRequest({ utilisateurId = null, commandeId = null, numer
   }
 
   const active = getScenario({ utilisateurId, commandeId, operateur });
+
+  // Sans scénario admin épinglé, un numéro qui est déjà un numéro de test
+  // officiel PawaPay pour cet opérateur est utilisé TEL QUEL : le scénario
+  // (succès, échec, SUBMITTED) est alors piloté par le numéro du compte GoLivra.
+  if (!active) {
+    const official = findOfficialScenarioByMsisdn(opKey, numeroCompte);
+    if (official) {
+      return {
+        mode: 'sandbox',
+        numeroCompte: official.def.msisdn,
+        numeroReel: numeroCompte || null,
+        operateur: opKey,
+        methode: SANDBOX[opKey].methode,
+        pays: SANDBOX[opKey].pays,
+        scenario: official.key,
+        statutAttendu: official.def.statutAttendu,
+        delaiMs: official.def.delaiMs,
+      };
+    }
+  }
+
   const scenarioKey = active?.scenario || DEFAULT_SCENARIO;
   const def = SANDBOX[opKey][scenarioKey] || SANDBOX[opKey][DEFAULT_SCENARIO];
 
@@ -247,6 +271,32 @@ function resolvePhoneForRequest({ utilisateurId = null, commandeId = null, numer
     statutAttendu: def.statutAttendu,
     delaiMs: def.delaiMs,
   };
+}
+
+/** Normalise un MSISDN en chiffres (242 + 9 chiffres). */
+function normalizeMsisdnDigits(phone) {
+  if (phone == null) return '';
+  let digits = String(phone).replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.length === 9) digits = `242${digits}`;
+  return digits;
+}
+
+/** Retrouve le scénario dont le MSISDN de test officiel correspond au numéro. */
+function findOfficialScenarioByMsisdn(opKey, phone) {
+  if (!SANDBOX[opKey]) return null;
+  const digits = normalizeMsisdnDigits(phone);
+  if (digits.length !== 12 || !digits.startsWith('242')) return null;
+  for (const [key, def] of Object.entries(SANDBOX[opKey])) {
+    if (key === 'pays' || key === 'methode' || !def || typeof def !== 'object') continue;
+    if (normalizeMsisdnDigits(def.msisdn) === digits) return { key, def };
+  }
+  return null;
+}
+
+/** Vrai si le numéro est un MSISDN de test officiel PawaPay pour cet opérateur. */
+function isOfficialTestMsisdn(opKey, phone) {
+  return Boolean(findOfficialScenarioByMsisdn(opKey, phone));
 }
 
 // Import paresseux pour éviter une dépendance circulaire
@@ -276,4 +326,6 @@ module.exports = {
   listScenarios,
   listActive,
   resolvePhoneForRequest,
+  findOfficialScenarioByMsisdn,
+  isOfficialTestMsisdn,
 };

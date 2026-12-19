@@ -172,7 +172,8 @@ Variables à définir dans Render :
 | `SUPABASE_SECRET_KEY` | clé secrète serveur (secret) |
 | `SUPABASE_STORAGE_BUCKET` | `public` |
 | `CORS_ORIGINS` | origines web autorisées, séparées par des virgules |
-| `OTP_TEST_MODE` | `1` sans Twilio, `0` avec Twilio |
+| `OTP_TEST_MODE` | `1` sans Twilio, `0` avec Twilio (en production, limité aux numéros de `OTP_TEST_PHONES`) |
+| `OTP_TEST_PHONES` | numéros autorisés au mode test en production (E.164, virgules) |
 | `ENTERPRISE_AUTO_APPROVE` | `0` en production |
 | `EXPO_ACCESS_TOKEN` | token Expo (secret, optionnel) |
 | `TWILIO_ACCOUNT_SID` | secret, si Twilio actif |

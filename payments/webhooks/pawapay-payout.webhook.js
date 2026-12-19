@@ -116,14 +116,29 @@ async function handle(db, payload, options = {}) {
     signatureVerified: sigCheck.verified,
   });
 
+  const now = new Date().toISOString();
+
+  // Statut non terminal (ACCEPTED, SUBMITTED, PENDING, PROCESSING…) : le
+  // payout reste en traitement. Aucun événement journalisé → le futur
+  // callback COMPLETED/FAILED sera bien traité.
+  if (isProcessingStatus(remoteStatus)) {
+    await withdrawalRepo.updatePayout(db, payoutRow.id, {
+      statut: 'en_traitement',
+      response_payload: { ...(payoutRow.responsePayload || {}), webhook: payload },
+    });
+    return { ok: true, payoutRow, processing: true };
+  }
+
+  if (!isSuccessStatus(remoteStatus) && !isFailedStatus(remoteStatus)) {
+    return { ok: true, ignored: 'statut_non_terminal', status: remoteStatus, terminal: false };
+  }
+
   try {
     const log = await logEvent(db, { payoutId, status: remoteStatus, payload });
     if (log.duplicate) return { ok: true, dejaTraite: true };
   } catch (err) {
     logError({ msg: 'pawapay_payout_log_failed', error: err.message });
   }
-
-  const now = new Date().toISOString();
 
   if (isSuccessStatus(remoteStatus)) {
     await withdrawalRepo.updatePayout(db, payoutRow.id, {
@@ -144,14 +159,6 @@ async function handle(db, payload, options = {}) {
     });
     const failed = await withdrawalService.failWithdrawal(db, payoutRow.withdrawalId || null, `PawaPay ${remoteStatus}`);
     return { ok: true, ...failed };
-  }
-
-  if (isProcessingStatus(remoteStatus)) {
-    await withdrawalRepo.updatePayout(db, payoutRow.id, {
-      statut: 'en_traitement',
-      response_payload: { ...(payoutRow.responsePayload || {}), webhook: payload },
-    });
-    return { ok: true, payoutRow, processing: true };
   }
 
   return { ok: true, ignored: 'statut_ignore', status: remoteStatus };

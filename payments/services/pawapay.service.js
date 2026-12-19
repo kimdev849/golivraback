@@ -40,8 +40,9 @@ function countryToCorrespondent(country, provider) {
   const c = String(country || 'CG').toUpperCase();
   const p = String(provider || '').toLowerCase();
   if (c === 'CG') {
-    if (p.includes('mtn')) return 'MTN_MOMO_CG';
-    if (p.includes('airtel')) return 'AIRTEL_CG';
+    // Codes correspondants officiels PawaPay (docs v2 /deposits /payouts).
+    if (p.includes('mtn')) return 'MTN_MOMO_COG';
+    if (p.includes('airtel')) return 'AIRTEL_COG';
   }
   return null;
 }

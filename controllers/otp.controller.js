@@ -17,12 +17,46 @@ function isOtpTestModeEnabled() {
   return process.env.OTP_TEST_MODE === '1' || process.env.OTP_TEST_MODE === 'true';
 }
 
+function isProduction() {
+  return process.env.NODE_ENV === 'production';
+}
+
 function isTwilioConfigured() {
   const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
   const token = process.env.TWILIO_AUTH_TOKEN?.trim();
   const messaging = process.env.TWILIO_MESSAGING_SERVICE_SID?.trim();
   const from = process.env.TWILIO_FROM_NUMBER?.trim();
   return Boolean(sid && token && (messaging || from));
+}
+
+/** Liste blanche OTP_TEST_PHONES (numéros E.164 séparés par des virgules). */
+function getAllowedOtpTestPhones() {
+  const raw = process.env.OTP_TEST_PHONES || '';
+  const list = [];
+  for (const part of raw.split(',')) {
+    const normalized = normalizeCgE164(part);
+    if (normalized) list.push(normalized);
+  }
+  return list;
+}
+
+function isAllowedOtpTestPhone(telephone) {
+  const normalized = normalizeCgE164(telephone);
+  if (!normalized) return false;
+  return getAllowedOtpTestPhones().includes(normalized);
+}
+
+/**
+ * Le mode test (code OTP renvoyé dans la réponse) :
+ *   - en développement : OTP_TEST_MODE=1, ou Twilio absent (comportement local),
+ *   - en production : UNIQUEMENT si OTP_TEST_MODE=1 ET numéro dans OTP_TEST_PHONES.
+ *     Jamais de bascule automatique en mode test quand Twilio manque.
+ */
+function isOtpTestModeForPhone(telephone) {
+  if (!isProduction()) {
+    return isOtpTestModeEnabled() || !isTwilioConfigured();
+  }
+  return isOtpTestModeEnabled() && isAllowedOtpTestPhone(telephone);
 }
 
 async function requestOtp(req, res, next) {
@@ -81,16 +115,30 @@ async function requestOtp(req, res, next) {
       );
     }
 
-    const testMode = isOtpTestModeEnabled() || !isTwilioConfigured();
+    const testMode = isOtpTestModeForPhone(telephone);
     if (testMode) {
       if (!isTwilioConfigured()) {
-        console.warn('[golivra] Twilio non configuré — OTP renvoyé en mode test (code visible dans la réponse).');
+        console.warn('[golivra] Twilio non configuré — OTP en mode test (code visible dans la réponse).');
       }
       return res.json({
         message: 'Code OTP généré (mode test).',
         testMode: true,
         otpCode: code,
       });
+    }
+
+    // Mode réel : sans Twilio, impossible d'envoyer le SMS. En production on
+    // refuse explicitement (jamais de repli silencieux en mode test).
+    if (!isTwilioConfigured()) {
+      try {
+        await deleteOtpByPhoneAndCode(db, telephone, code);
+      } catch (cleanupError) {
+        console.warn('Rollback OTP impossible (SMS non configuré) :', cleanupError.message);
+      }
+      throw createHttpError(
+        503,
+        'Envoi SMS indisponible : configuration SMS manquante. Ce numéro n’est pas autorisé au mode test.',
+      );
     }
 
     try {
@@ -167,4 +215,6 @@ async function verifyOtp(req, res, next) {
 module.exports = {
   requestOtp,
   verifyOtp,
+  isOtpTestModeForPhone,
+  getAllowedOtpTestPhones,
 };

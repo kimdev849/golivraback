@@ -5,7 +5,9 @@
 
 function isSuccessStatus(status) {
   const s = String(status || '').toUpperCase();
-  return s === 'COMPLETED' || s === 'SUCCESS' || s === 'SUCCESSFUL' || s === 'ACCEPTED' || s === 'PAID';
+  // ACCEPTED et SUBMITTED ne sont JAMAIS des succès : la transaction est
+  // seulement en cours de traitement chez PawaPay.
+  return s === 'COMPLETED' || s === 'SUCCESS' || s === 'SUCCESSFUL' || s === 'PAID';
 }
 
 function isFailedStatus(status) {

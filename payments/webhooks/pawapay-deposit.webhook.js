@@ -139,6 +139,13 @@ async function handle(db, payload, options = {}) {
       signatureVerified: sigCheck.verified,
     });
 
+    // Statut non terminal (ACCEPTED, SUBMITTED, PENDING, PROCESSING…) : le
+    // paiement reste « en_attente ». On ne journalise PAS d'événement ici,
+    // sinon le futur callback COMPLETED/FAILED serait vu comme « déjà traité ».
+    if (!isSuccessStatus(remoteStatus) && !isFailedStatus(remoteStatus)) {
+      return { ok: true, ignored: 'statut_non_terminal', status: remoteStatus, terminal: false };
+    }
+
     try {
       const log = await logEvent(db, { depositId, status: remoteStatus, paiementId: paiement.id, payload });
       if (log.duplicate) return { ok: true, dejaTraite: true };
@@ -259,6 +266,16 @@ async function handle(db, payload, options = {}) {
   }
 
   const remoteStatus = verification.status;
+  if (!isSuccessStatus(remoteStatus) && !isFailedStatus(remoteStatus)) {
+    return {
+      ok: true,
+      ignored: 'statut_non_terminal',
+      status: remoteStatus,
+      terminal: false,
+      livraison_id: livraison.id,
+    };
+  }
+
   try {
     const log = await logEvent(db, { depositId, status: remoteStatus, paiementId: null, payload });
     if (log.duplicate) return { ok: true, dejaTraite: true };

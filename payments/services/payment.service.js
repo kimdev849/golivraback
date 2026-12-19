@@ -12,6 +12,8 @@
 
 const paymentRepo = require('../repositories/payment.repository');
 const pawapay = require('./pawapay.service');
+const { normalizePaymentRequest } = require('../dto/payment.dto');
+const { detectOperatorFromPhone } = require('../../utils/operator-detection');
 const { createHttpError } = require('../../utils/http');
 const { info: logInfo, warn: logWarn, error: logError } = require('../../utils/logger');
 
@@ -125,9 +127,41 @@ async function initiate(db, commandeId, clientId, payload) {
     throw createHttpError(400, 'Le délai de paiement (5 minutes) est expiré : la commande a été annulée.');
   }
 
+  // Opérateur Mobile Money : le numéro fourni (ou le téléphone du compte) fait
+  // foi (24206… → MTN, 24205… → Airtel). Sans numéro exploitable, on garde
+  // l'opérateur explicitement demandé, puis celui enregistré sur la commande.
+  const normalized = normalizePaymentRequest({
+    provider: payload.methode || payload.provider || payload.methodePaiement,
+    numero_compte: payload.numeroCompte || payload.numero_compte,
+    providerCountry: payload.providerCountry,
+    providerCorrespondent: payload.providerCorrespondent,
+  });
+  let phoneForOperator = normalized.numeroCompte || '';
+  if (!phoneForOperator) {
+    const { data: clientRow } = await db
+      .from('utilisateurs')
+      .select('telephone')
+      .eq('id', clientId)
+      .maybeSingle();
+    phoneForOperator = clientRow?.telephone ? String(clientRow.telephone).trim() : '';
+  }
+  const detectedOperator = phoneForOperator ? detectOperatorFromPhone(phoneForOperator) : null;
+  const storedMethode =
+    commande.methode_paiement === 'mtn_money' || commande.methode_paiement === 'airtel_money'
+      ? commande.methode_paiement
+      : null;
+  const resolvedMethode = detectedOperator || normalized.methode || storedMethode;
+  if (resolvedMethode !== 'mtn_money' && resolvedMethode !== 'airtel_money') {
+    throw createHttpError(
+      400,
+      'Opérateur Mobile Money non reconnu. Utilisez un numéro MTN (06…) ou Airtel (05…).',
+    );
+  }
+  const resolvedPayload = { ...normalized, methode: resolvedMethode };
+
   // Le client ne paie que les segments acceptés (jamais plus que le total initial).
   const montantFcfa = await computePayableAmount(db, commande);
-  const paiement = await ensurePendingPayment(db, commande, clientId, payload, montantFcfa);
+  const paiement = await ensurePendingPayment(db, commande, clientId, resolvedPayload, montantFcfa);
 
   if (paiement.statut === 'valide') {
     return { paiement, commande, dejaValide: true, simulation: false };
@@ -151,26 +185,30 @@ async function initiate(db, commandeId, clientId, payload) {
         ...(paiement.metadata || {}),
         mode: 'test',
         paid_at: now,
-        provider: payload.methode === 'mtn_money' ? 'mtn' : 'airtel',
+        provider: resolvedMethode === 'mtn_money' ? 'mtn' : 'airtel',
       },
     });
     return { paiement: updated, commande, simulation: true, dejaValide: false };
   }
 
-  // Live : appel PawaPay
+  // PawaPay (sandbox ou live) : appel dépôt
   const depositId = newDepositId();
-  const providerCorrespondent = payload.providerCorrespondent || pawapay.countryToCorrespondent('CG', payload.methode);
-  const phoneNumber = String(payload.numeroCompte || payload.numero_compte || '').trim();
+  const providerCorrespondent =
+    resolvedPayload.providerCorrespondent ||
+    pawapay.countryToCorrespondent('CG', resolvedMethode);
+  const phoneNumber = String(
+    resolvedPayload.numeroCompte || phoneForOperator || '',
+  ).trim();
   if (!phoneNumber) {
-    throw createHttpError(400, 'Numéro Mobile Money requis pour le paiement live.');
+    throw createHttpError(400, 'Numéro Mobile Money requis pour le paiement.');
   }
   const apiRes = await pawapay.initiateDeposit({
     depositId,
     montantFcfa: Number(paiement.montantFcfa),
     currency: 'XAF',
-    methode: payload.methode,
+    methode: resolvedMethode,
     numeroCompte: phoneNumber,
-    pays: payload.providerCountry || 'CG',
+    pays: resolvedPayload.providerCountry || 'CG',
     metadata: [
       { fieldName: 'paiementId', fieldValue: paiement.id },
       { fieldName: 'commandeId', fieldValue: commande.id },
@@ -252,9 +290,20 @@ async function autoInitiatePaymentIfReady(db, commandeId) {
   const numeroCompte = user?.telephone ? String(user.telephone).trim() : '';
   if (!numeroCompte) return { initie: false, raison: 'telephone_absent' };
 
+  const detectedOperator = detectOperatorFromPhone(numeroCompte);
+  const methode =
+    detectedOperator ||
+    (commande.methode_paiement === 'mtn_money' || commande.methode_paiement === 'airtel_money'
+      ? commande.methode_paiement
+      : null);
+  if (!methode) {
+    return { initie: false, raison: 'operateur_non_reconnu' };
+  }
+
   const result = await initiate(db, commande.id, commande.client_id, {
-    provider: commande.methode_paiement || 'airtel_money',
-    numero_compte: numeroCompte,
+    methode,
+    numeroCompte,
+    providerCountry: 'CG',
   });
   return { initie: true, result, raison: null };
 }

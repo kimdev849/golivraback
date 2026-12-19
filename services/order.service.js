@@ -274,7 +274,24 @@ async function createOrderFromPayload(db, clientId, payload) {
     }
   }
 
-  const methode = CLIENT_METHODE_PAIEMENT.has(methodePaiement) ? methodePaiement : 'airtel_money';
+  // Opérateur Mobile Money : déduit du téléphone du client (24206… → MTN,
+  // 24205… → Airtel). La méthode demandée ne sert que si le numéro n'est pas
+  // exploitable ; aucun repli silencieux sur Airtel.
+  const { detectOperatorFromPhone } = require('../utils/operator-detection');
+  const { data: clientRow } = await db
+    .from('utilisateurs')
+    .select('telephone')
+    .eq('id', clientId)
+    .maybeSingle();
+  const detectedOperator = detectOperatorFromPhone(clientRow?.telephone);
+  const requestedMethode = CLIENT_METHODE_PAIEMENT.has(methodePaiement) ? methodePaiement : null;
+  const methode = detectedOperator || requestedMethode;
+  if (!methode) {
+    throw createHttpError(
+      400,
+      'Opérateur Mobile Money non reconnu. Utilisez un numéro MTN (06…) ou Airtel (05…).',
+    );
+  }
 
   let segmentList = segments;
   if (!Array.isArray(segmentList) || segmentList.length === 0) {
