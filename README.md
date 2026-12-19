@@ -91,7 +91,7 @@ Voir [`payments/README.md`](./payments/README.md) pour l'architecture complète 
 
 ### Option recommandée — Render (gratuit pour tester)
 
-1. Compte sur [Render](https://render.com/) (possible avec le même e-mail que GitHub, ex. `kimjaver7@gmail.com`).
+1. Compte sur [Render](https://render.com/) (possible avec le même e-mail que GitHub, ex. `kimdev849@gmail.com`).
 2. **New** → **Blueprint** → connecter le dépôt **kimdev849/golivraback** (autoriser Render sur GitHub si demandé).
 3. Render détecte `render.yaml` : valider le service **golivra-api**.
 4. Renseigner les variables d’environnement (Supabase secret, Twilio, etc.) — les mêmes que dans `.env.example`, **sans** commiter de secrets.
@@ -141,7 +141,7 @@ Dépôt cible : [https://github.com/kimdev849/golivraback](https://github.com/ki
 
 ```bash
 git config user.email "kimdev849@gmail.com"
-git config user.name "GoLivra Dev"
+git config user.name "Kimdev849"
 ```
 
 **Règle obligatoire :** Après chaque modification, commit + push automatique dans le dépôt du composant modifié :
